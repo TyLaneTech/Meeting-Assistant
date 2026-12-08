@@ -134,26 +134,38 @@ def test_the_first_wave_looks_at_every_speaker_before_any_twice():
 
 def test_a_one_line_speaker_still_gets_a_look():
     # Speaker 3 says one 1.3 s line: too short for an anchor, so it used to
-    # be never looked at and left unnamed. It gets a look just after the line
-    # ends, once the app's highlight has caught up; a 0.5 s blip, one said
-    # over someone else, and a speaker with real turns get none.
+    # be never looked at and left unnamed. Its first look is just after the
+    # line ends, once the app's highlight has caught up, and a second one
+    # earlier in the line catches a quicker highlight. A speaker with real
+    # turns gets none.
     tl = planner.build([seg(1, "Speaker 1", 0, 20), seg(2, "Speaker 3", 22.0, 23.3),
                         seg(3, "Speaker 1", 26, 40), seg(4, "Speaker 4", 41.0, 41.5),
                         seg(5, "Speaker 5", 45, 46.2), seg(6, "Speaker 1", 46.0, 60)])
     assert "Speaker 3" not in planner.candidates(tl)
     looks = planner.fragments(tl, ["Speaker 3", "Speaker 4", "Speaker 5", "Speaker 1"])
-    assert [(m.key, m.kind) for m in looks] == [("Speaker 3", "fragment")]
-    t = looks[0].t
-    assert 23.3 <= t <= 23.3 + planner.FRAGMENT_AFTER and tl.turn_at(t).key == "Speaker 3"
-    # A "yeah" right after someone else stops would catch their highlight.
+    by_key = {}
+    for m in looks:
+        by_key.setdefault(m.key, []).append(m.t)
+    assert set(by_key) == {"Speaker 3", "Speaker 4", "Speaker 5"}
+    first, second = by_key["Speaker 3"]
+    assert 23.3 <= first <= 23.3 + planner.FRAGMENT_AFTER and tl.turn_at(first).key == "Speaker 3"
+    assert 22.0 + planner.LOOSE_EARLIEST <= second <= first - planner.LOOSE_GAP
+    # A 0.5 s blip is looked at after it is over (the highlight trails it),
+    # and a line someone else starts over is looked at before they could
+    # have taken the highlight.
+    assert all(41.8 <= t <= 41.5 + planner.LOOSE_AFTER for t in by_key["Speaker 4"])
+    assert all(t <= 46.0 + planner.LOOSE_TAKEOVER for t in by_key["Speaker 5"])
+    # A "yeah" right after someone else stops still gets a loose look; the
+    # resolver sets aside whoever was talking just before.
     tl = planner.build([seg(1, "Speaker 1", 0, 20), seg(2, "Speaker 3", 20.3, 21.6)])
-    assert planner.fragments(tl, ["Speaker 3"]) == []
+    looks = planner.fragments(tl, ["Speaker 3"])
+    assert looks and all(planner.loose_fits(tl, tl.turns[1], m.t) for m in looks)
     # The owner answering at once rules out the later moments, not the line:
     # the look moves back into it (the dbt Labs meeting's "Sick").
     tl = planner.build([seg(1, "me", 10.0, 11.2), seg(2, "Speaker 3", 11.3, 12.6),
                         seg(3, "me", 12.7, 13.6), seg(4, "Speaker 1", 20, 40)])
     looks = planner.fragments(tl, ["Speaker 3"])
-    assert len(looks) == 1 and 12.3 <= looks[0].t <= 12.4
+    assert 12.3 <= looks[0].t <= 12.4
 
 
 # ── the resolver ────────────────────────────────────────────────────────────
@@ -311,26 +323,83 @@ def test_without_voices_a_two_person_key_is_only_reported():
     assert not ops_by_type(res, "move") and not ops_by_type(res, "split")
 
 
-def test_an_unnamed_speaker_seen_once_gets_a_guess_never_an_applied_name():
+def test_a_one_line_speaker_the_screen_shows_is_named_without_teaching_the_library():
     # Speaker 1 is Dana, settled over three turns; Speaker 3 said one line and
-    # one look showed Dana: not enough to decide, but worth offering. The
-    # guess is its own change (it never drags Dana's sure name down to a
-    # suggestion) and teaches the voice library nothing.
+    # one look showed Dana. One clear look at a one-line speaker is enough to
+    # name it when the person speaks elsewhere in the meeting. It is its own
+    # change (it never drags Dana's sure name down), links Dana's profile and
+    # teaches the voice library nothing.
     segs = [seg(i, "Speaker 1", i * 10, i * 10 + 8) for i in range(3)] + [seg(9, "Speaker 3", 31, 32.3)]
     obs = [look(i * 10 + 3, "Dana Lee", oid=i) for i in range(3)] + [look(32.7, "Dana Lee", oid=9)]
     tl = planner.build(segs)
     res = resolver.resolve(tl, obs, keys_for(tl), NameBook({"Dana Lee": "g1"}))
     names = {tuple(op.keys): op for op in ops_by_type(res, "name")}
-    sure, guess = names[("Speaker 1",)], names[("Speaker 3",)]
+    sure, frag = names[("Speaker 1",)], names[("Speaker 3",)]
     assert sure.confidence >= runs.HIGH
-    assert guess.name == "Dana Lee" and guess.confidence <= resolver.GUESS_CEILING
-    assert not guess.train and "too short to check by voice" in guess.reason
-    assert res.decisions["Speaker 3"].tentative
-    for autonomy in ("suggest", "apply_confident", "act_fully"):
-        assert runs.policy(guess, runs.RunSpec(autonomy=autonomy))[0] == "suggest"
-    # A speaker that already has a name gets no guess.
+    assert frag.name == "Dana Lee" and frag.global_id == "g1" and frag.link
+    assert not frag.train and not frag.create_profile
+    assert res.decisions["Speaker 3"].fragment and not res.decisions["Speaker 3"].tentative
+    assert runs.policy(frag, runs.RunSpec(autonomy="apply_confident")) == ("apply", False)
+    assert runs.policy(frag, runs.RunSpec(autonomy="suggest"))[0] == "suggest"
+    # A speaker that already has a name is left alone.
     keys = keys_for(tl, names={"Speaker 3": "Sam Park"}, set_by={"Speaker 3": "user"})
     res = resolver.resolve(tl, obs, keys, NameBook({"Dana Lee": "g1"}))
+    assert not [op for op in ops_by_type(res, "name") if "Speaker 3" in op.keys]
+
+
+def test_how_sure_a_one_line_name_is_depends_on_who_the_screen_showed():
+    segs = [seg(i, "Speaker 1", i * 10, i * 10 + 8) for i in range(3)] + [seg(9, "Speaker 3", 31, 32.3)]
+    base = [look(i * 10 + 3, "Dana Lee", oid=i) for i in range(3)]
+    tl = planner.build(segs)
+    # Someone the voice library knows who says nothing else: applied only
+    # when the user lets the AI act fully, never with a new profile.
+    res = resolver.resolve(tl, base + [look(32.7, "Bo Chan", oid=9)], keys_for(tl),
+                           NameBook({"Dana Lee": "g1", "Bo Chan": "g2"}))
+    op = next(op for op in ops_by_type(res, "name") if op.keys == ["Speaker 3"])
+    assert op.name == "Bo Chan" and not op.train
+    assert runs.policy(op, runs.RunSpec(autonomy="act_fully"))[0] == "apply"
+    assert runs.policy(op, runs.RunSpec(autonomy="apply_confident"))[0] == "suggest"
+    # A name nobody knows is only ever a suggestion.
+    res = resolver.resolve(tl, base + [look(32.7, "Zed Quill", oid=9)], keys_for(tl),
+                           NameBook({"Dana Lee": "g1"}))
+    op = next(op for op in ops_by_type(res, "name") if op.keys == ["Speaker 3"])
+    assert op.confidence <= resolver.GUESS_CEILING and not op.train
+    for autonomy in ("suggest", "apply_confident", "act_fully"):
+        assert runs.policy(op, runs.RunSpec(autonomy=autonomy))[0] == "suggest"
+
+
+def test_a_one_line_reply_is_not_named_after_the_highlight_it_followed():
+    # Speaker 3's 0.6 s "yeah" comes right after Dana (Speaker 1) stops. A
+    # look showing only Dana is her highlight still up: it names nothing. A
+    # look showing Dana and Sam names Sam, the one left.
+    segs = [seg(1, "Speaker 1", 0, 9), seg(2, "Speaker 2", 10, 19), seg(3, "Speaker 1", 20, 29),
+            seg(4, "Speaker 2", 30, 39), seg(5, "Speaker 1", 40, 49.5), seg(9, "Speaker 3", 50, 50.6),
+            seg(6, "Speaker 2", 53, 62)]
+    tl = planner.build(segs)
+    base = [look(s, n, oid=i) for i, (s, n) in enumerate(
+        [(3, "Dana Lee"), (13, "Sam Park"), (23, "Dana Lee"), (33, "Sam Park"), (43, "Dana Lee"),
+         (56, "Sam Park")])]
+    book = NameBook({"Dana Lee": "g1", "Sam Park": "g2"})
+    res = resolver.resolve(tl, base + [look(51.2, "Dana Lee", oid=9)], keys_for(tl), book)
+    assert not [op for op in ops_by_type(res, "name") if "Speaker 3" in op.keys]
+    both = Observation(t=51.2, kind="fragment", meeting_visible=True, app="teams",
+                       layout="gallery", id=9,
+                       speaking=[Sighting("Dana Lee", "border", 0.9, None, False),
+                                 Sighting("Sam Park", "border", 0.9, None, False)])
+    res = resolver.resolve(tl, base + [both], keys_for(tl), book)
+    op = next(op for op in ops_by_type(res, "name") if op.keys == ["Speaker 3"])
+    assert op.name == "Sam Park" and op.confidence >= runs.HIGH
+    # When the voice library says the line is Dana's own (the diarizer split
+    # her voice), her highlight is hers either way.
+    keys = keys_for(tl)
+    keys["Speaker 3"].voice = {"name": "Dana Lee", "verdict": "clear", "similarity": 0.7}
+    res = resolver.resolve(tl, base + [look(51.2, "Dana Lee", oid=9)], keys, book)
+    op = next(op for op in ops_by_type(res, "name") if op.keys == ["Speaker 3"])
+    assert op.name == "Dana Lee"
+    # Right after a speaker nobody has named, a look could be theirs: unused.
+    tl2 = planner.build(segs[:4] + [seg(5, "Speaker 4", 46, 49.5)] + segs[5:])
+    res = resolver.resolve(tl2, base[:4] + base[5:] + [look(51.2, "Sam Park", oid=9)],
+                           keys_for(tl2), book)
     assert not [op for op in ops_by_type(res, "name") if "Speaker 3" in op.keys]
 
 

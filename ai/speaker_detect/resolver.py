@@ -14,6 +14,7 @@ tile-based sightings are dropped for the meeting (``non_specific``).
 """
 from __future__ import annotations
 
+import bisect
 import math
 import re
 from collections import defaultdict
@@ -23,7 +24,8 @@ import numpy as np
 
 from ai.speaker_detect.names import NameBook
 from ai.speaker_detect.observations import CUE_WEIGHT, Observation
-from ai.speaker_detect.planner import Timeline
+from ai.speaker_detect.planner import (LOOSE_AFTER, LOOSE_EARLIEST, Timeline, anchorless,
+                                       loose_fits, stale_turns)
 
 STRONG_CUES = ("banner", "caption")
 TILE_CUES = ("main_tile", "border")
@@ -47,6 +49,13 @@ VOICE_COVERAGE = 0.7
 # A guess at a speaker nobody has named stays under every autonomy's apply
 # threshold (0.7), so it is only ever a suggestion.
 GUESS_CEILING = 0.69
+# A one-line speaker the screen showed clearly: applied under the default
+# autonomy when the person also speaks elsewhere in the meeting, under "act
+# fully" when the voice library or the invite knows them.
+FRAGMENT_PRESENT = 0.86
+FRAGMENT_KNOWN = 0.78
+# A loose look's reading must hold this share of the speaker's usable looks.
+FRAGMENT_SHARE = 0.75
 _DEFAULT_NAME = re.compile(r"^speaker \d+$", re.I)
 
 
@@ -83,6 +92,9 @@ class Decision:
     # A best guess for a speaker nobody has named, from too little to decide
     # on: only ever offered as a suggestion.
     tentative: bool = False
+    # Named liberally from the screen alone (a speaker only fragment looks
+    # can see): its few seconds of audio teach the voice library nothing.
+    fragment: bool = False
 
 
 @dataclass
@@ -427,6 +439,134 @@ def _move_confidence(items: list[tuple[int, float, float]], reliability: float |
     return max(0.0, min(0.95, conf))
 
 
+def _fragment_decisions(tl: Timeline, observations: list[Observation],
+                        keys: dict[str, KeyState], book: NameBook,
+                        decisions: dict[str, Decision], *, owner: str | None,
+                        forced: dict, protected: set, forbidden: dict, lying: set[str],
+                        heard: dict) -> dict[str, Decision]:
+    """Unnamed speakers only fragment looks can see (a "yeah", a one-line
+    answer), named from the screen liberally: one clear look is enough.
+
+    A look counts for the line it loosely fits, even when someone else
+    talked just before; whoever that was is set aside from what it shows,
+    since their highlight may still be up. When who that was is not known,
+    the look counts for nothing. What is left must be one person, other
+    than the owner, that the line's own voice does not contradict."""
+    out: dict[str, Decision] = {}
+    blank = [k for k, ks in keys.items()
+             if is_default_name(ks.name, k) and not ks.is_noise and k not in forced
+             and k not in protected and not (decisions.get(k) and decisions[k].person
+                                             and not decisions[k].tentative)]
+    if not blank or not observations:
+        return out
+    blank = [k for k in blank if k in anchorless(tl)]
+    if not blank:
+        return out
+
+    def identity(k2: str) -> str | None:
+        d2 = decisions.get(k2)
+        if d2 and d2.person and not d2.tentative:
+            return d2.person
+        ks2 = keys.get(k2)
+        if ks2 and not ks2.is_noise and not is_default_name(ks2.name, k2):
+            return ks2.name
+        return None
+
+    present = {d.person for d in decisions.values() if d.person and not d.tentative}
+    present |= {ks.name for k, ks in keys.items()
+                if not ks.is_noise and not is_default_name(ks.name, k)}
+    turns_of: dict[str, list] = defaultdict(list)
+    for tr in tl.turns:
+        turns_of[tr.key].append(tr)
+    visible = sorted((o for o in observations if o.meeting_visible and o.speaking),
+                     key=lambda o: o.t)
+    times = [o.t for o in visible]
+    for k in blank:
+        ks = keys[k]
+        voice = ks.voice or {}
+        voice_name = voice.get("name") if voice.get("verdict") in ("strong", "clear") else None
+        att = heard.get(k) or {}
+        counts: dict[str, int] = defaultdict(int)
+        seen_in: dict[str, set[int]] = defaultdict(set)
+        ev: dict[str, list[int]] = defaultdict(list)
+        usable = 0
+        fits = []
+        for tr in turns_of[k]:
+            lo = bisect.bisect_left(times, tr.start + LOOSE_EARLIEST - 1e-6)
+            hi = bisect.bisect_right(times, tr.end + LOOSE_AFTER + 1e-6)
+            fits += [(visible[i], tr) for i in range(lo, hi) if loose_fits(tl, tr, times[i])]
+        for o, tr in fits:
+            stale, unknown = set(), False
+            for s_tr in stale_turns(tl, tr, o.t):
+                who = identity(s_tr.key)
+                if who is None:
+                    unknown = True
+                    break
+                # One voice the diarizer split: the line's own voice says it
+                # is the same person, so the highlight is theirs either way.
+                if not (voice_name and book.same(voice_name, who)) and \
+                        not any(book.same(a[0], who) for a in att.values()):
+                    stale.add(who)
+            if unknown:
+                continue
+            people: list[str] = []
+            for s in o.speaking:
+                if s.self_view:
+                    continue
+                person = s.person or book.resolve(s.label)[0]
+                if not person or (owner and book.same(person, owner)):
+                    continue
+                if person in forbidden.get(k, ()) or any(book.same(person, x) for x in stale):
+                    continue
+                if (person in lying and s.cue not in STRONG_CUES) or \
+                        (o.pinned and s.cue in TILE_CUES) or \
+                        (s.cue == "other" and s.confidence < 0.6):
+                    continue
+                if not any(book.same(person, x) for x in people):
+                    people.append(person)
+            if not people:
+                continue
+            usable += 1
+            if len(people) == 1:
+                counts[people[0]] += 1
+                seen_in[people[0]].add(tr.idx)
+                if o.id is not None:
+                    ev[people[0]].append(o.id)
+        if not counts:
+            continue
+        p = max(counts, key=counts.get)
+        n = counts[p]
+        share = n / usable
+        if share < FRAGMENT_SHARE:
+            continue
+        if att and not any(book.same(a[0], p) for a in att.values()):
+            continue          # its own voice says someone else
+        if voice.get("verdict") == "strong" and voice.get("name") and \
+                not book.same(voice["name"], p):
+            continue
+        agrees = bool(voice.get("name")) and book.same(voice["name"], p)
+        _name, gid, known = book.resolve(p)
+        secs = sum(tr.length for tr in turns_of[k])
+        looks = f"{n} look{'' if n == 1 else 's'}"
+        if any(book.same(p, x) for x in present):
+            conf = FRAGMENT_PRESENT + 0.03 * min(n - 1, 2) + (0.03 if agrees else 0.0)
+            why = (f"the screen showed {p} speaking in {looks} at its {secs:.1f} s of speech, "
+                   f"and {p} speaks elsewhere in the meeting")
+            tentative = False
+        elif known:
+            conf = FRAGMENT_KNOWN + 0.03 * min(n - 1, 2) + (0.03 if agrees else 0.0)
+            why = f"the screen showed {p} speaking in {looks} at its {secs:.1f} s of speech"
+            tentative = False
+        else:
+            conf = GUESS_CEILING
+            why = (f"the screen showed {p} speaking in {looks} at its {secs:.1f} s of speech, "
+                   f"a name nobody else in the meeting has")
+            tentative = True
+        out[k] = Decision(k, p, gid, min(conf, 0.95), len(seen_in[p]), share, dict(counts),
+                          ev[p][:12], why, tentative=tentative, fragment=not tentative)
+    return out
+
+
 def resolve(tl: Timeline, observations: list[Observation], keys: dict[str, KeyState],
             book: NameBook, *, owner: str | None = None, constraints: list[dict] | None = None,
             recheck_user_labels: bool = False, trust_screen: bool = False,
@@ -633,10 +773,16 @@ def resolve(tl: Timeline, observations: list[Observation], keys: dict[str, KeySt
         decisions[k] = Decision(k, p, gid, min(conf, GUESS_CEILING), d.turns, share, d.votes,
                                 d.evidence, why, tentative=True)
 
+    decisions.update(_fragment_decisions(
+        tl, observations, keys, book, decisions, owner=owner, forced=forced,
+        protected=protected, forbidden=forbidden, lying=lying, heard=heard))
+
     ops: list[Op] = []
     # Name ops, grouped by person so fragments of one voice become one change
-    # (a guess apart from the rest, so it never drags a sure name down to one).
-    grouped: dict[tuple[str, bool], list[Decision]] = defaultdict(list)
+    # (a guess apart from the rest, so it never drags a sure name down to one,
+    # and a fragment named from the screen alone apart too, so it neither
+    # lowers a sure name nor gets trained into the library with it).
+    grouped: dict[tuple[str, bool, bool], list[Decision]] = defaultdict(list)
     for k, d in decisions.items():
         ks = keys[k]
         if not d.person or k in protected or ks.name in protected_names:
@@ -648,7 +794,7 @@ def resolve(tl: Timeline, observations: list[Observation], keys: dict[str, KeySt
             continue
         if book.same(ks.name, d.person):
             if ks.global_id is None and d.profile_id:
-                grouped[(d.person, d.tentative)].append(d)   # named but unlinked: link it
+                grouped[(d.person, d.tentative, d.fragment)].append(d)   # named but unlinked: link it
             continue
         default = is_default_name(ks.name, k)
         if k in forced:
@@ -671,9 +817,9 @@ def resolve(tl: Timeline, observations: list[Observation], keys: dict[str, KeySt
                 d.confidence = min(d.confidence, 0.85)
         if ks.is_noise and d.turns < 4:
             continue
-        grouped[(d.person, d.tentative)].append(d)
+        grouped[(d.person, d.tentative, d.fragment)].append(d)
 
-    for (person, tentative), ds in grouped.items():
+    for (person, tentative, fragment), ds in grouped.items():
         conf = min(d.confidence for d in ds) if len(ds) > 1 else ds[0].confidence
         gid = next((d.profile_id for d in ds if d.profile_id), None)
         replaced = sorted({keys[d.key].name for d in ds
@@ -687,7 +833,7 @@ def resolve(tl: Timeline, observations: list[Observation], keys: dict[str, KeySt
         # turns in this person's voice; a key the screen saw two people in but
         # the voices could not sort out teaches nothing, and nor does a guess.
         train, train_segs = True, []
-        if tentative:
+        if tentative or fragment:
             train = False
         elif any(d.key in heard for d in ds):
             mine = sorted((i for d in ds for i, a in heard.get(d.key, {}).items()
@@ -698,8 +844,11 @@ def resolve(tl: Timeline, observations: list[Observation], keys: dict[str, KeySt
             train = False
         lead = max(ds, key=lambda d: d.confidence)
         reason = lead.reason if len(ds) == 1 else f"{lead.key}: {lead.reason}"
+        # A fragment links to a profile that exists and never makes one: a
+        # name read once off the screen is not enough to start a voice.
+        link = gid is not None if fragment else True
         ops.append(Op("name", [d.key for d in ds], name=person, global_id=gid, confidence=conf,
-                      link=True, create_profile=gid is None, train=train,
+                      link=link, create_profile=gid is None and link, train=train,
                       train_segments=train_segs, replaces=", ".join(replaced) or None,
                       summary=summary, reason=reason,
                       evidence=[e for d in ds for e in d.evidence][:24]))

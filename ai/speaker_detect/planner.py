@@ -11,9 +11,12 @@ to look, never a statement of who talked. Three kinds of moments:
 - audits: moments chosen without regard to keys (one per stretch of speech,
   and inside long turns nobody has looked at), which is how a voice the
   diarizer merged or misassigned gets caught;
-- fragment looks: for a key whose every turn is too short for an anchor, a
-  moment just after its longest turns, so a one-line speaker still gets a
-  look (weaker evidence, which the resolver only ever suggests from).
+- fragment looks: for a key with no anchor at all (its turns are too short,
+  or someone else is always talking), moments in and just after its longest
+  turns, so a one-line speaker still gets a look. When no clean moment
+  exists, a loose one is taken anyway (``loose_fits``): the resolver then
+  sets aside whoever was talking just before, whose highlight may still be
+  up, rather than skipping the look.
 
 A moment sits well inside a turn: the meeting app's highlight trails the
 voice by up to about two seconds, and a moment while someone else (or the
@@ -27,13 +30,21 @@ from dataclasses import dataclass, field
 LAG = 1.6           # seconds into a turn before the app's highlight is trusted
 TAIL = 0.7          # and this far from its end
 MIN_TURN = 2.5      # shorter turns get no anchor
-FRAGMENT_MIN = 0.8  # shortest turn a fragment look is tried in
+FRAGMENT_MIN = 0.3  # shortest turn a fragment look is tried in
 FRAGMENT_AFTER = 0.45   # a fragment look is at most this far past the turn's end
 FRAGMENT_EARLIEST = 1.0     # and at least this far into it
 FRAGMENT_STEP = 0.3
 # A "yeah" right after someone else catches the highlight still on them: a
 # fragment is looked at only when nobody else talked this long before the look.
 FRAGMENT_QUIET = 2.6
+# A loose look: at least this far into the line and at most this far past
+# its end (the highlight trails the voice, so a half-second "yeah" shows
+# after it is over), and never once someone else has talked this long since
+# the line began (their highlight may have taken over).
+LOOSE_EARLIEST = 0.8
+LOOSE_AFTER = 1.2
+LOOSE_TAKEOVER = 0.4
+LOOSE_GAP = 0.5     # a second loose look in one line is this far before the first
 OVERLAP_BEFORE = 1.5
 OWNER_BEFORE = 1.0
 MERGE_GAP = 1.0     # lines of one key this close form one turn
@@ -158,6 +169,11 @@ def candidates(tl: Timeline, depth: str = "standard") -> dict[str, list[Moment]]
     return out
 
 
+def anchorless(tl: Timeline) -> set[str]:
+    """Keys no anchor moment can be found for: only fragment looks see them."""
+    return {tr.key for tr in tl.turns} - set(candidates(tl))
+
+
 def first_wave(cands: dict[str, list[Moment]], talk: dict[str, float],
                depth: str = "standard") -> list[Moment]:
     """Breadth first, most talk time first: every key's best moment, then
@@ -215,12 +231,61 @@ def _quiet_before(tl: Timeline, t: float, turn: Turn, span: float) -> bool:
     return not any(tr.key != turn.key and tr.start < t and tr.end > lo for tr in tl.turns)
 
 
+def loose_fits(tl: Timeline, tr: Turn, t: float) -> bool:
+    """``t`` can be read as ``tr``'s, loosely: inside the line or just after
+    it, and nobody else has started talking long enough before ``t`` to hold
+    the highlight. Whoever was talking as the line began may still show (see
+    ``stale_turns``); the owner never names anyone, so is no obstacle."""
+    if not (tr.start + LOOSE_EARLIEST - 1e-6 <= t <= tr.end + LOOSE_AFTER + 1e-6):
+        return False
+    return not any(o.key != tr.key and tr.start < o.start <= t - LOOSE_TAKEOVER
+                   for o in tl.turns)
+
+
+def stale_turns(tl: Timeline, tr: Turn, t: float) -> list[Turn]:
+    """Other speakers whose highlight may still be up at ``t``: talking at
+    the time or until shortly before it."""
+    return [o for o in tl.turns
+            if o.key != tr.key and o.start < t and o.end > t - FRAGMENT_QUIET]
+
+
+def _strict_fragment(tl: Timeline, tr: Turn) -> float | None:
+    # The latest moment that works, the highlight being likelier to have
+    # caught up: from just past the line back to a second into it (someone
+    # answering at once, the owner included, rules out the later moments).
+    t = min(tr.start + LAG, tr.end + FRAGMENT_AFTER)
+    while t >= tr.start + FRAGMENT_EARLIEST - 1e-6:
+        if not tl.crowded(t, tr) and tl.turn_at(t) == tr and \
+                _quiet_before(tl, t, tr, FRAGMENT_QUIET):
+            return round(t, 2)
+        t -= FRAGMENT_STEP
+    return None
+
+
+def _loose_fragment(tl: Timeline, tr: Turn, before: float | None = None) -> float | None:
+    """The latest loose moment for ``tr`` (at most ``before``)."""
+    t = min(tr.start + LAG, tr.end + LOOSE_AFTER)
+    if before is not None:
+        t = min(t, before)
+    earliest = tr.start + LOOSE_EARLIEST
+    while t >= earliest - 1e-6:
+        if loose_fits(tl, tr, t):
+            return round(t, 2)
+        t -= FRAGMENT_STEP
+    # The steps can pass over the one moment left when someone answers at
+    # once: the earliest is tried on its own.
+    if (before is None or earliest <= before + 1e-6) and loose_fits(tl, tr, earliest):
+        return round(earliest, 2)
+    return None
+
+
 def fragments(tl: Timeline, keys, per_key: int = 2) -> list[Moment]:
-    """A look for each of ``keys`` that has no anchor at all (every turn
-    under MIN_TURN): just after its longest turns, once the app's highlight
-    has caught up and before anyone else starts, and only when nobody else
-    spoke just before (their highlight would still be up). Still weaker than
-    an anchor, so one look only ever backs a suggestion."""
+    """Looks for each of ``keys`` (keys with no anchor at all), in their
+    longest turns: a clean moment when there is one (once the app's
+    highlight has caught up, before anyone else starts, nobody else just
+    before), else a loose one. A key with fewer turns than ``per_key`` gets a
+    second, earlier loose look in its line, so the highlight is caught
+    whether it was quick or slow."""
     by_key: dict[str, list[Turn]] = {}
     for tr in tl.turns:
         if tr.key in keys:
@@ -228,24 +293,24 @@ def fragments(tl: Timeline, keys, per_key: int = 2) -> list[Moment]:
     out: list[Moment] = []
     for k in keys:
         trs = by_key.get(k) or []
-        if not trs or any(tr.length >= MIN_TURN for tr in trs):
-            continue
+        if any(not tl.crowded(t, tr) for tr in trs for t in _turn_moments(tr, 1e9)):
+            continue          # it has an anchor
         n = 0
         for tr in sorted(trs, key=lambda tr: -tr.length):
             if tr.length < FRAGMENT_MIN:
                 break
-            # The latest moment that works, the highlight being likelier to
-            # have caught up: from just past the line back to a second into
-            # it (someone answering at once, the owner included, rules out
-            # the later moments).
-            t = min(tr.start + LAG, tr.end + FRAGMENT_AFTER)
-            while t >= tr.start + FRAGMENT_EARLIEST - 1e-6:
-                if not tl.crowded(t, tr) and tl.turn_at(t) == tr and \
-                        _quiet_before(tl, t, tr, FRAGMENT_QUIET):
-                    out.append(Moment(round(t, 2), "fragment", k, tr.idx))
+            t = _strict_fragment(tl, tr)
+            if t is None:
+                t = _loose_fragment(tl, tr)
+            if t is None:
+                continue
+            out.append(Moment(t, "fragment", k, tr.idx))
+            n += 1
+            if len(trs) < per_key and n < per_key:
+                t2 = _loose_fragment(tl, tr, before=t - LOOSE_GAP)
+                if t2 is not None:
+                    out.append(Moment(t2, "fragment", k, tr.idx))
                     n += 1
-                    break
-                t -= FRAGMENT_STEP
             if n >= per_key:
                 break
     return out

@@ -48,7 +48,7 @@ SCOUT_WIDTH = 1568
 READ_WIDTH = 1280
 CROP_MARGIN = 40
 MAX_WAVES = 3
-MAX_FRAGMENT_LOOKS = 24      # per meeting: one-line speakers each get a look, within reason
+MAX_FRAGMENT_LOOKS = 40      # per meeting: one-line speakers each get a look or two, within reason
 HIGH, MEDIUM = 0.85, 0.7
 
 DEFAULT_MODELS = {
